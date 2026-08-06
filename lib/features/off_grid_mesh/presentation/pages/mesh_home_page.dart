@@ -83,6 +83,7 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
     // the kill switch fell back to opening it — pick that up on return.
     if (state == AppLifecycleState.resumed) {
       unawaited(_refreshAirplaneModeStatus());
+      unawaited(_session.refreshSharedLocation());
     }
   }
 
@@ -178,6 +179,10 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
           passphrase: result.passphrase,
           maxHop: result.maxHop,
           identity: identity,
+          beacon: const EdgezBeaconConfig(
+            shareLocation: true,
+            intervalSeconds: 45,
+          ),
         ),
       );
     } catch (e) {

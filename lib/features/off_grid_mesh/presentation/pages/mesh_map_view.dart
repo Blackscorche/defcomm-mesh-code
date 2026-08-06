@@ -1,16 +1,13 @@
 import 'dart:async';
 
 import 'package:off_grid_mesh/core/theme/app_colors.dart';
-import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_local_cache.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_marker.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_marker_store.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_zone_store.dart';
-import 'package:off_grid_mesh/init_dependencies.dart';
 import 'package:edgez_flutter_sdk/edgez_flutter_sdk.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:get_storage/get_storage.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -40,7 +37,6 @@ class _MeshMapViewState extends State<MeshMapView> {
   Position? _selfPosition;
   String? _locationError;
   StreamSubscription<Position>? _positionSub;
-  Timer? _beaconPushTimer;
   final Set<int> _selectedNodeNums = {};
   bool _satelliteBaseMap = true;
   bool _zoneDrawing = false;
@@ -61,7 +57,6 @@ class _MeshMapViewState extends State<MeshMapView> {
     widget.markerStore.removeListener(_onChanged);
     widget.zoneStore.removeListener(_onChanged);
     _positionSub?.cancel();
-    _beaconPushTimer?.cancel();
     _mapController.dispose();
     super.dispose();
   }
@@ -97,8 +92,7 @@ class _MeshMapViewState extends State<MeshMapView> {
           _locationError = null;
         });
       }
-      unawaited(_pushLocationBeacon(initial));
-
+      unawaited(widget.session.refreshSharedLocation());
       _positionSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
@@ -106,44 +100,10 @@ class _MeshMapViewState extends State<MeshMapView> {
         ),
       ).listen((pos) {
         if (mounted) setState(() => _selfPosition = pos);
-      });
-
-      // Re-push our own fix periodically so contacts see a roughly-fresh
-      // position — the SDK's own beacon loop keeps resending the *last*
-      // value it was given, it doesn't read a live location on its own.
-      _beaconPushTimer = Timer.periodic(const Duration(seconds: 45), (_) {
-        final pos = _selfPosition;
-        if (pos != null) unawaited(_pushLocationBeacon(pos));
+        unawaited(widget.session.refreshSharedLocation());
       });
     } catch (e) {
       if (mounted) setState(() => _locationError = 'Could not get location: $e');
-    }
-  }
-
-  Future<void> _pushLocationBeacon(Position pos) async {
-    if (widget.session.state.connection != EdgezConnectionType.ble) return;
-    try {
-      final cache = MeshLocalCache(serviceLocator<GetStorage>());
-      final settings = cache.readSettings();
-      if (settings == null) return;
-      final identity = await serviceLocator<EdgezIdentityStore>().getOrCreate();
-      await widget.session.initializeMesh(
-        EdgezMeshConfig(
-          countryCode: settings.countryCode,
-          meshId: settings.meshId,
-          passphrase: settings.passphrase,
-          maxHop: settings.maxHop,
-          identity: identity,
-          beacon: EdgezBeaconConfig(
-            shareLocation: true,
-            latitude: pos.latitude,
-            longitude: pos.longitude,
-            locationTimestampMs: DateTime.now().millisecondsSinceEpoch,
-          ),
-        ),
-      );
-    } catch (_) {
-      // Best-effort — the local tactical grid still works without it.
     }
   }
 
@@ -442,7 +402,9 @@ class _MeshMapViewState extends State<MeshMapView> {
     final markers = widget.markerStore.markers;
     final center = _selfPosition != null
         ? LatLng(_selfPosition!.latitude, _selfPosition!.longitude)
-        : (nodes.isNotEmpty ? LatLng(nodes.first.latitude!, nodes.first.longitude!) : null);
+        : (nodes.isNotEmpty
+            ? LatLng(nodes.first.latitude!, nodes.first.longitude!)
+            : null);
 
     return Column(
       children: [

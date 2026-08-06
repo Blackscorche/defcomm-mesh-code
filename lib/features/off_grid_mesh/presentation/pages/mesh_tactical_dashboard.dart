@@ -114,6 +114,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
         locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
       );
       if (mounted) setState(() => _selfPosition = initial);
+      unawaited(widget.session.refreshSharedLocation());
       _positionSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
@@ -121,6 +122,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
         ),
       ).listen((pos) {
         if (mounted) setState(() => _selfPosition = pos);
+        unawaited(widget.session.refreshSharedLocation());
       });
     } catch (e) {
       if (mounted) setState(() => _locationError = 'Could not get location: $e');
@@ -131,10 +133,12 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
     if (_selfPosition != null) {
       return LatLng(_selfPosition!.latitude, _selfPosition!.longitude);
     }
-    final withLocation = widget.session.state.sortedNodes.where((n) => n.hasLocation);
+    final withLocation = widget.session.state.sortedNodes.where(
+      (node) => node.hasLocation,
+    );
     if (withLocation.isNotEmpty) {
-      final n = withLocation.first;
-      return LatLng(n.latitude!, n.longitude!);
+      final node = withLocation.first;
+      return LatLng(node.latitude!, node.longitude!);
     }
     return null;
   }
