@@ -65,17 +65,17 @@ class _MeshConversationPageState extends State<MeshConversationPage> {
   Future<void> _toggleRecording() async {
     if (_isRecording) {
       setState(() => _isRecording = false);
-      await _session.stopAndSendVoiceMessage(toNode: widget.nodeNum);
+      await _session.finishVoiceMessage(toNode: widget.nodeNum);
       return;
     }
-    final started = await _session.startVoiceRecording();
+    final started = await _session.startVoiceMessage();
     if (started && mounted) setState(() => _isRecording = true);
   }
 
   Future<void> _cancelRecording() async {
     if (!_isRecording) return;
     setState(() => _isRecording = false);
-    await _session.cancelVoiceRecording();
+    await _session.cancelVoiceMessage();
   }
 
   Future<void> _startCall(BuildContext context) async {

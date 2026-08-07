@@ -1,16 +1,13 @@
 import 'dart:async';
 
 import 'package:defcomm/core/theme/app_colors.dart';
-import 'package:defcomm/features/off_grid_mesh/data/mesh_local_cache.dart';
 import 'package:defcomm/features/off_grid_mesh/data/mesh_marker.dart';
 import 'package:defcomm/features/off_grid_mesh/data/mesh_marker_store.dart';
 import 'package:defcomm/features/off_grid_mesh/data/mesh_zone_store.dart';
-import 'package:defcomm/init_dependencies.dart';
 import 'package:edgez_flutter_sdk/edgez_flutter_sdk.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:get_storage/get_storage.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -40,7 +37,6 @@ class _MeshMapViewState extends State<MeshMapView> {
   Position? _selfPosition;
   String? _locationError;
   StreamSubscription<Position>? _positionSub;
-  Timer? _beaconPushTimer;
   final Set<int> _selectedNodeNums = {};
   bool _satelliteBaseMap = true;
   bool _zoneDrawing = false;
@@ -61,7 +57,6 @@ class _MeshMapViewState extends State<MeshMapView> {
     widget.markerStore.removeListener(_onChanged);
     widget.zoneStore.removeListener(_onChanged);
     _positionSub?.cancel();
-    _beaconPushTimer?.cancel();
     _mapController.dispose();
     super.dispose();
   }
@@ -97,7 +92,7 @@ class _MeshMapViewState extends State<MeshMapView> {
           _locationError = null;
         });
       }
-      unawaited(_pushLocationBeacon(initial));
+      unawaited(widget.session.refreshSharedLocation());
 
       _positionSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
@@ -106,44 +101,10 @@ class _MeshMapViewState extends State<MeshMapView> {
         ),
       ).listen((pos) {
         if (mounted) setState(() => _selfPosition = pos);
-      });
-
-      // Re-push our own fix periodically so contacts see a roughly-fresh
-      // position — the SDK's own beacon loop keeps resending the *last*
-      // value it was given, it doesn't read a live location on its own.
-      _beaconPushTimer = Timer.periodic(const Duration(seconds: 45), (_) {
-        final pos = _selfPosition;
-        if (pos != null) unawaited(_pushLocationBeacon(pos));
+        unawaited(widget.session.refreshSharedLocation());
       });
     } catch (e) {
       if (mounted) setState(() => _locationError = 'Could not get location: $e');
-    }
-  }
-
-  Future<void> _pushLocationBeacon(Position pos) async {
-    if (widget.session.state.connection != EdgezConnectionType.ble) return;
-    try {
-      final cache = MeshLocalCache(serviceLocator<GetStorage>());
-      final settings = cache.readSettings();
-      if (settings == null) return;
-      final identity = await serviceLocator<EdgezIdentityStore>().getOrCreate();
-      await widget.session.initializeMesh(
-        EdgezMeshConfig(
-          countryCode: settings.countryCode,
-          meshId: settings.meshId,
-          passphrase: settings.passphrase,
-          maxHop: settings.maxHop,
-          identity: identity,
-          beacon: EdgezBeaconConfig(
-            shareLocation: true,
-            latitude: pos.latitude,
-            longitude: pos.longitude,
-            locationTimestampMs: DateTime.now().millisecondsSinceEpoch,
-          ),
-        ),
-      );
-    } catch (_) {
-      // Best-effort — the local tactical grid still works without it.
     }
   }
 
@@ -153,6 +114,7 @@ class _MeshMapViewState extends State<MeshMapView> {
     });
   }
 
+  /// Quick shortcut — the "Drop marker" button drops at your own position.
   Future<void> _dropMarkerAtSelf() async {
     final pos = _selfPosition;
     if (pos == null) {
@@ -161,14 +123,21 @@ class _MeshMapViewState extends State<MeshMapView> {
       );
       return;
     }
+    await _dropMarkerAt(LatLng(pos.latitude, pos.longitude));
+  }
+
+  /// Drops a marker at an arbitrary point — wired to a long-press on the
+  /// map itself, so a meeting point can be set anywhere, not just at your
+  /// own position (standard "long-press to drop a pin" map convention).
+  Future<void> _dropMarkerAt(LatLng point) async {
     final label = await _promptForLabel();
     if (label == null || !mounted) return;
     final contactCount =
         widget.session.state.sortedNodes.where((n) => n.opensConversation).length;
     await widget.markerStore.dropAndBroadcast(
       label: label,
-      latitude: pos.latitude,
-      longitude: pos.longitude,
+      latitude: point.latitude,
+      longitude: point.longitude,
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -509,7 +478,15 @@ class _MeshMapViewState extends State<MeshMapView> {
                   options: MapOptions(
                     initialCenter: center,
                     initialZoom: 16,
+                    // See mesh_tactical_dashboard.dart — bounds the camera
+                    // to what the tile providers actually serve so pinching
+                    // past their real max zoom can't leave the map blank.
+                    minZoom: 3,
+                    maxZoom: 19,
                     onTap: (_, point) => _handleMapTap(point),
+                    // Long-press to drop a marker right there — the "Drop
+                    // marker" button below only drops at your own position.
+                    onLongPress: (_, point) => unawaited(_dropMarkerAt(point)),
                   ),
                   children: [
                     TileLayer(
@@ -600,7 +577,13 @@ class _MeshMapViewState extends State<MeshMapView> {
                     onPressed: _selectedNodeNums.isEmpty ? null : _messageSelected,
                     icon: const Icon(Icons.send, size: 18),
                     label: Text('Message (${_selectedNodeNums.length})'),
-                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.secondaryGreen),
+                    // See mesh_tactical_dashboard.dart — a disabled button
+                    // ignores backgroundColor and falls back to a near-white
+                    // theme default with this app's white-seeded ColorScheme.
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.secondaryGreen,
+                      disabledBackgroundColor: AppColors.secondaryGreen,
+                    ),
                   ),
                 ),
               ],

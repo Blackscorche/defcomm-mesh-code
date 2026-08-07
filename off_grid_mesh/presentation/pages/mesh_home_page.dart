@@ -43,6 +43,15 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   // if the user leaves and re-opens this screen mid-session.
   static bool _cacheRestored = false;
 
+  // Without this, EdgezMeshSession's _lastMeshConfig stays null until the
+  // user manually opens Mesh Settings and hits Save — even with valid
+  // settings already saved from a previous session. Every other mesh
+  // operation (messaging, calls, location sharing, contacts) needs
+  // _lastMeshConfig set, so a plain app relaunch would otherwise show
+  // nothing at all until Settings gets manually re-opened. Guarded the same
+  // way as the cache restore above: once per app lifetime, not per mount.
+  static bool _meshAutoInitAttempted = false;
+
   bool _dirty = false;
   Timer? _persistTimer;
   bool _airplaneModeOn = false;
@@ -58,6 +67,12 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
     if (!_cacheRestored) {
       _cacheRestored = true;
       _cache.restoreInto(_session);
+    }
+
+    if (!_meshAutoInitAttempted) {
+      _meshAutoInitAttempted = true;
+      final saved = _cache.readSettings();
+      if (saved != null) unawaited(_initializeMesh(saved, silent: true));
     }
 
     _session.addListener(_onSessionChanged);
@@ -83,6 +98,7 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
     // the kill switch fell back to opening it — pick that up on return.
     if (state == AppLifecycleState.resumed) {
       unawaited(_refreshAirplaneModeStatus());
+      unawaited(_session.refreshSharedLocation());
     }
   }
 
@@ -94,6 +110,21 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   Future<void> _confirmAndActivateKillSwitch() async {
     final activated = await confirmAndActivateKillSwitch(context, _killSwitch, _session);
     if (activated && mounted) setState(() => _airplaneModeOn = true);
+  }
+
+  /// See the matching helper in mesh_tactical_dashboard.dart — startVoiceCall
+  /// throws (mic permission denied, peer unavailable, call in progress) and
+  /// this shortcut button was firing it unawaited with nothing to catch the
+  /// error, so a failed call silently did nothing in a release build.
+  Future<void> _startVoiceCall(int nodeNum) async {
+    try {
+      await _session.startVoiceCall(nodeNum);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not start call: $e')),
+      );
+    }
   }
 
   Future<void> _showCalloutDialog() async {
@@ -169,19 +200,36 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
     );
     if (result == null) return;
     await _cache.writeSettings(result);
+    await _initializeMesh(result, silent: false);
+  }
+
+  /// Joins the mesh with [settings]. Used both when the user explicitly
+  /// saves Mesh Settings, and to silently re-join on app startup using
+  /// whatever was saved last time — see [_meshAutoInitAttempted].
+  Future<void> _initializeMesh(MeshJoinSettings settings, {required bool silent}) async {
     try {
       final identity = await serviceLocator<EdgezIdentityStore>().getOrCreate();
       await _session.initializeMesh(
         EdgezMeshConfig(
-          countryCode: result.countryCode,
-          meshId: result.meshId,
-          passphrase: result.passphrase,
-          maxHop: result.maxHop,
+          countryCode: settings.countryCode,
+          meshId: settings.meshId,
+          passphrase: settings.passphrase,
+          maxHop: settings.maxHop,
           identity: identity,
+          beacon: const EdgezBeaconConfig(
+            shareLocation: true,
+            intervalSeconds: 45,
+          ),
         ),
       );
+      // Android 13+ blocks all notifications, including the SDK's own
+      // incoming-message/incoming-call alerts, until this is granted —
+      // nothing in the SDK or this app asked for it before. Best-effort:
+      // if the user declines, mesh still works, they just won't get
+      // background alerts.
+      unawaited(_session.sdk.requestNotificationPermission());
     } catch (e) {
-      if (!mounted) return;
+      if (silent || !mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('Could not save mesh settings: $e')));
@@ -367,7 +415,7 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
                               },
                         onCall: !node.opensConversation || !state.voiceCall.isIdle
                             ? null
-                            : () => _session.startVoiceCall(node.nodeNum),
+                            : () => _startVoiceCall(node.nodeNum),
                       );
                     },
                   ),

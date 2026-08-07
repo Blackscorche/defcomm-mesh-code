@@ -233,8 +233,13 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
             width: double.infinity,
             child: ElevatedButton(
               onPressed: _saving ? null : _save,
+              // See mesh_tactical_dashboard.dart's BLE device chips — a
+              // disabled button ignores backgroundColor and falls back to a
+              // near-white theme default with this app's white-seeded
+              // ColorScheme.
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.secondaryGreen,
+                disabledBackgroundColor: AppColors.secondaryGreen,
                 padding: const EdgeInsets.symmetric(vertical: 14),
               ),
               child: _saving

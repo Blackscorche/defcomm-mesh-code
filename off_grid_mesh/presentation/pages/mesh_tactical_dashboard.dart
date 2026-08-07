@@ -63,11 +63,14 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
   bool _showTeamMarkers = true;
   bool _showMissionMarkers = true;
   bool _measuring = false;
+  bool _placingMarker = false;
   final List<LatLng> _measurePoints = [];
   bool _zoneDrawing = false;
   final List<LatLng> _zonePoints = [];
   bool _showZones = true;
   final Set<int> _selectedNodeNums = {};
+  bool _leftSidebarCollapsed = false;
+  bool _rightSidebarCollapsed = false;
 
   Position? _selfPosition;
   String? _locationError;
@@ -118,6 +121,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
         locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
       );
       if (mounted) setState(() => _selfPosition = initial);
+      unawaited(widget.session.refreshSharedLocation());
       _positionSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
@@ -125,6 +129,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
         ),
       ).listen((pos) {
         if (mounted) setState(() => _selfPosition = pos);
+        unawaited(widget.session.refreshSharedLocation());
       });
     } catch (e) {
       if (mounted) setState(() => _locationError = 'Could not get location: $e');
@@ -149,6 +154,8 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
     });
   }
 
+  /// Quick shortcut — drops a marker at your own current position. Used by
+  /// the Missions tab's FAB, where there's no map on screen to tap.
   Future<void> _dropMarkerAtSelf() async {
     final pos = _selfPosition;
     if (pos == null) {
@@ -157,6 +164,13 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
       );
       return;
     }
+    await _dropMarkerAt(LatLng(pos.latitude, pos.longitude));
+  }
+
+  /// Drops a marker at an arbitrary map point — used by the "Mark" tool's
+  /// tap-to-place flow (see [_handleMapTap]), so a meeting point can be set
+  /// anywhere on the map, not just at your own position.
+  Future<void> _dropMarkerAt(LatLng point) async {
     final controller = TextEditingController(text: 'Meeting point');
     final label = await showDialog<String>(
       context: context,
@@ -195,13 +209,29 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
         widget.session.state.sortedNodes.where((n) => n.opensConversation).length;
     await widget.markerStore.dropAndBroadcast(
       label: label,
-      latitude: pos.latitude,
-      longitude: pos.longitude,
+      latitude: point.latitude,
+      longitude: point.longitude,
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Dropped "$label" — sent to $contactCount contact(s).')),
     );
+  }
+
+  /// [EdgezMeshSession.startVoiceCall] throws (mic permission denied, peer
+  /// unavailable, call already in progress) — the button that triggers it
+  /// was firing that Future unawaited with nothing to catch the error, so
+  /// in a release build a failed call attempt looked like the button just
+  /// silently did nothing. Surfacing it here instead.
+  Future<void> _startVoiceCall(int nodeNum) async {
+    try {
+      await widget.session.startVoiceCall(nodeNum);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not start call: $e')),
+      );
+    }
   }
 
   Future<void> _messageSelected() async {
@@ -280,6 +310,11 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
   }
 
   void _handleMapTap(LatLng point) {
+    if (_placingMarker) {
+      setState(() => _placingMarker = false);
+      unawaited(_dropMarkerAt(point));
+      return;
+    }
     if (_zoneDrawing) {
       setState(() => _zonePoints.add(point));
       return;
@@ -531,7 +566,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: Row(
         children: [
-          const Icon(Icons.shield, color: AppColors.secondaryGreen, size: 22),
+          Image.asset('images/defcomm_logo_1.png', height: 22, width: 22),
           const SizedBox(width: 10),
           Text('DEFCOMM MESH',
               style: GoogleFonts.poppins(
@@ -599,12 +634,70 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
   }
 
   // ── Map tab ────────────────────────────────────────────────────────────
+  bool get _sidebarsCollapsed => _leftSidebarCollapsed && _rightSidebarCollapsed;
+
+  void _toggleSidebars() {
+    setState(() {
+      final collapse = !_sidebarsCollapsed;
+      _leftSidebarCollapsed = collapse;
+      _rightSidebarCollapsed = collapse;
+    });
+  }
+
   Widget _buildMapTab() {
-    return Row(
+    return Stack(
       children: [
-        SizedBox(width: 300, child: _buildLeftSidebar()),
-        Expanded(child: _buildMapArea()),
-        SizedBox(width: 250, child: _buildRightSidebar()),
+        Row(
+          children: [
+            ClipRect(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeInOut,
+                width: _leftSidebarCollapsed ? 0 : 300,
+                child: OverflowBox(
+                  alignment: Alignment.centerLeft,
+                  minWidth: 300,
+                  maxWidth: 300,
+                  child: _buildLeftSidebar(),
+                ),
+              ),
+            ),
+            Expanded(child: _buildMapArea()),
+            ClipRect(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeInOut,
+                width: _rightSidebarCollapsed ? 0 : 250,
+                child: OverflowBox(
+                  alignment: Alignment.centerRight,
+                  minWidth: 250,
+                  maxWidth: 250,
+                  child: _buildRightSidebar(),
+                ),
+              ),
+            ),
+          ],
+        ),
+        // Only needed once collapsed — while expanded, the sidebars'
+        // own content (Mark/Measure, team roster, etc.) covers this
+        // corner, so a restore button there would just sit on top of it.
+        if (_sidebarsCollapsed)
+          Positioned(
+            top: 10,
+            right: 10,
+            child: Material(
+              color: const Color(0xFF10160A),
+              shape: const CircleBorder(),
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: _toggleSidebars,
+                child: const Padding(
+                  padding: EdgeInsets.all(10),
+                  child: Icon(Icons.dock_outlined, color: AppColors.secondaryGreen, size: 20),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -631,7 +724,35 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
             options: MapOptions(
               initialCenter: center,
               initialZoom: 16,
+              // Neither MapOptions nor TileLayer had a max zoom before —
+              // pinching past what the tile providers actually serve
+              // (both ArcGIS World_Imagery and OSM top out around 19) left
+              // the camera zoomed into empty/blank tiles with nothing to
+              // show. Bounding it keeps the camera within what can
+              // actually render.
+              minZoom: 3,
+              maxZoom: 19,
               onTap: (_, point) => _handleMapTap(point),
+              // Long-press the map itself to go full-screen — collapses
+              // both sidebars at once. The restore button (top-right,
+              // only shown while collapsed) is the only way back.
+              onLongPress: (_, __) {
+                if (!_sidebarsCollapsed) {
+                  setState(() {
+                    _leftSidebarCollapsed = true;
+                    _rightSidebarCollapsed = true;
+                    // These tools' hints/controls live in the sidebar that's
+                    // about to disappear, and their on-map hint chips share
+                    // the same top-right corner as the restore button below
+                    // — going full-screen cleanly means leaving tool mode.
+                    _measuring = false;
+                    _measurePoints.clear();
+                    _placingMarker = false;
+                    _zoneDrawing = false;
+                    _zonePoints.clear();
+                  });
+                }
+              },
             ),
             children: [
               TileLayer(
@@ -702,6 +823,15 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
                   ? 'Tap two points to measure'
                   : '${_measureMeters!.toStringAsFixed(0)} m',
               color: Colors.amberAccent,
+            ),
+          ),
+        if (_placingMarker)
+          const Positioned(
+            top: 10,
+            right: 10,
+            child: _InfoChip(
+              label: 'Tap the map to drop a marker',
+              color: Colors.orangeAccent,
             ),
           ),
         if (_selectedNodeNums.isNotEmpty)
@@ -836,7 +966,20 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
       child: ListView(
         children: [
           _SidebarHeader('MAP TOOLS'),
-          _ToolButton(icon: Icons.push_pin, label: 'Mark', onTap: _dropMarkerAtSelf),
+          _ToolButton(
+            icon: Icons.push_pin,
+            label: 'Mark',
+            selected: _placingMarker,
+            onTap: () => setState(() => _placingMarker = !_placingMarker),
+          ),
+          if (_placingMarker)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Text(
+                'Tap the map where you want to drop the marker',
+                style: GoogleFonts.poppins(color: Colors.white54, fontSize: 11),
+              ),
+            ),
           _ToolButton(
             icon: Icons.straighten,
             label: 'Measure',
@@ -886,7 +1029,12 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
                       ),
                       FilledButton(
                         onPressed: _zonePoints.length < 3 ? null : _finishZoneDrawing,
-                        style: FilledButton.styleFrom(backgroundColor: AppColors.secondaryGreen),
+                        // Same white-seeded-ColorScheme disabled-color issue
+                        // as the BLE device chips above.
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.secondaryGreen,
+                          disabledBackgroundColor: AppColors.secondaryGreen,
+                        ),
                         child: const Text('Finish'),
                       ),
                     ],
@@ -923,7 +1071,13 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
 
   // ── Team tab ───────────────────────────────────────────────────────────
   Widget _buildTeamTab() {
-    final contacts = widget.session.state.sortedNodes.where((n) => n.opensConversation).toList();
+    // Show every discovered node here, not just ones that open a
+    // conversation — matches the phone's contacts tab. Filtering to
+    // opensConversation before building the list meant a node whose
+    // deviceType didn't cleanly match "user" (sensor/relay nodes, or an
+    // unexpected string from real hardware) vanished entirely here while
+    // still showing up on phone, which just disables tapping instead.
+    final contacts = widget.session.state.sortedNodes;
     if (contacts.isEmpty) {
       return Center(
         child: Text('No mesh contacts discovered yet.',
@@ -936,6 +1090,7 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
       separatorBuilder: (_, __) => const Divider(color: Colors.white12, height: 1),
       itemBuilder: (_, i) {
         final node = contacts[i];
+        final canConverse = node.opensConversation;
         return ListTile(
           leading: CircleAvatar(
             backgroundColor: const Color(0xFF243808),
@@ -952,19 +1107,22 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
             mainAxisSize: MainAxisSize.min,
             children: [
               IconButton(
-                icon: const Icon(Icons.call, color: AppColors.secondaryGreen, size: 20),
+                icon: Icon(Icons.call,
+                    color: canConverse ? AppColors.secondaryGreen : Colors.white24, size: 20),
                 tooltip: 'Mesh call ${node.resolvedDisplayName}',
-                onPressed: widget.session.state.voiceCall.isIdle
-                    ? () => widget.session.startVoiceCall(node.nodeNum)
+                onPressed: canConverse && widget.session.state.voiceCall.isIdle
+                    ? () => _startVoiceCall(node.nodeNum)
                     : null,
               ),
-              const Icon(Icons.chevron_right, color: Colors.white38),
+              Icon(Icons.chevron_right, color: canConverse ? Colors.white38 : Colors.white12),
             ],
           ),
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => MeshConversationPage(nodeNum: node.nodeNum)),
-          ),
+          onTap: !canConverse
+              ? null
+              : () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => MeshConversationPage(nodeNum: node.nodeNum)),
+                  ),
         );
       },
     );
@@ -1091,14 +1249,23 @@ class _MeshTacticalDashboardState extends State<MeshTacticalDashboard> {
             for (final device in state.sortedBleDevices)
               ActionChip(
                 backgroundColor: AppColors.tertiaryGreen,
+                disabledColor: AppColors.tertiaryGreen,
                 label: Text(device.label, style: const TextStyle(color: Colors.white, fontSize: 12)),
-                onPressed: connected ? null : () => widget.session.connectBle(device.id),
+                // A null onPressed doesn't just stop taps — Material 3
+                // renders a disabled chip with its own theme-derived
+                // colors/opacity that ignore backgroundColor entirely. With
+                // this app's white-seeded ColorScheme that came out as a
+                // near-invisible white-on-white chip once already
+                // connected. Keeping a real (no-op-when-connected)
+                // callback keeps the chip fully opaque and legible.
+                onPressed: connected ? () {} : () => widget.session.connectBle(device.id),
               ),
             ActionChip(
               backgroundColor: const Color(0xFF243808),
+              disabledColor: const Color(0xFF243808),
               avatar: const Icon(Icons.search, size: 16, color: AppColors.secondaryGreen),
               label: const Text('Scan', style: TextStyle(color: Colors.white, fontSize: 12)),
-              onPressed: connected ? null : () => widget.session.startBleScan(),
+              onPressed: connected ? () {} : () => widget.session.startBleScan(),
             ),
           ],
         ),

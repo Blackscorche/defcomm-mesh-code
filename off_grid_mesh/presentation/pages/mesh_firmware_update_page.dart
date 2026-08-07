@@ -226,7 +226,14 @@ class _MeshFirmwareUpdatePageState extends State<MeshFirmwareUpdatePage> {
                   const SizedBox(height: 8),
                   ElevatedButton(
                     onPressed: _downloading ? null : _downloadFromManifest,
-                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.secondaryGreen),
+                    // Disabled buttons ignore backgroundColor and fall back
+                    // to a theme-derived color that, with this app's
+                    // white-seeded ColorScheme, renders as a near-invisible
+                    // white-on-white button — pin it explicitly.
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.secondaryGreen,
+                      disabledBackgroundColor: AppColors.secondaryGreen,
+                    ),
                     child: _downloading
                         ? const SizedBox(
                             width: 16,
