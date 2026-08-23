@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
 /// A user-dropped point of interest ("meeting place", waypoint, rally
 /// point) on the off-grid mesh map.
 ///
@@ -95,4 +97,25 @@ MeshMarker? tryDecodeMeshMarker(
   } catch (_) {
     return null;
   }
+}
+
+/// One-shot request to centre the map on a position.
+///
+/// The notification bridge can surface an SOS/callout from anywhere in the
+/// app, including over a screen that owns no map controller. Rather than
+/// plumb a controller through the alert path, the bridge publishes a target
+/// here and whichever map is currently mounted consumes it.
+final ValueNotifier<MeshMapTarget?> meshMapFocus =
+    ValueNotifier<MeshMapTarget?>(null);
+
+class MeshMapTarget {
+  const MeshMapTarget({
+    required this.latitude,
+    required this.longitude,
+    required this.label,
+  });
+
+  final double latitude;
+  final double longitude;
+  final String label;
 }

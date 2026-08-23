@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:off_grid_mesh/core/theme/app_colors.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_active_conversation.dart';
+import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_group.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_marker.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_zone.dart';
 import 'package:off_grid_mesh/init_dependencies.dart';
@@ -92,7 +95,10 @@ class _MeshConversationPageState extends State<MeshConversationPage> {
   Widget build(BuildContext context) {
     final node = _session.state.nodes[widget.nodeNum];
     final messages = (_session.state.conversations[widget.nodeNum] ?? const [])
-        .where((m) => !isMeshMarkerPayload(m.text) && !isMeshZonePayload(m.text))
+        .where((m) =>
+            !isMeshMarkerPayload(m.text) &&
+            !isMeshZonePayload(m.text) &&
+            !isMeshGroupTraffic(m.text))
         .toList();
 
     final callIdle = _session.state.voiceCall.isIdle;
@@ -101,6 +107,8 @@ class _MeshConversationPageState extends State<MeshConversationPage> {
       backgroundColor: const Color(0xFF0B0F05),
       appBar: AppBar(
         backgroundColor: AppColors.tertiaryGreen,
+        iconTheme: const IconThemeData(color: Colors.white),
+        actionsIconTheme: const IconThemeData(color: Colors.white),
         title: Text(
           node?.resolvedDisplayName ?? 'Mesh node',
           style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600),
@@ -142,9 +150,11 @@ class _MeshConversationPageState extends State<MeshConversationPage> {
             controller: _textController,
             isRecording: _isRecording,
             isSending: _isSending,
+            isPublicChannel: node?.isPublicChannel ?? false,
             onSend: _sendText,
             onStartStopRecording: _toggleRecording,
             onCancelRecording: _cancelRecording,
+            onOpenLiveTalk: () => unawaited(_startCall(context)),
           ),
         ],
       ),
@@ -215,17 +225,27 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.isRecording,
     required this.isSending,
+    required this.isPublicChannel,
     required this.onSend,
     required this.onStartStopRecording,
     required this.onCancelRecording,
+    required this.onOpenLiveTalk,
   });
 
   final TextEditingController controller;
   final bool isRecording;
   final bool isSending;
+
+  /// Public channels (the SDK's built-in talkgroups) are broadcast, live
+  /// comms — "OpenMANET Comms" in the SDK vendor's own example — not the
+  /// store-and-forward voice notes a 1:1 chat sends. So here the mic button
+  /// opens the call screen's hold-to-talk instead of recording a note; see
+  /// [onOpenLiveTalk].
+  final bool isPublicChannel;
   final VoidCallback onSend;
   final VoidCallback onStartStopRecording;
   final VoidCallback onCancelRecording;
+  final VoidCallback onOpenLiveTalk;
 
   @override
   Widget build(BuildContext context) {
@@ -269,11 +289,15 @@ class _Composer extends StatelessWidget {
             const SizedBox(width: 6),
             IconButton(
               icon: Icon(
-                isRecording ? Icons.stop_circle : Icons.mic,
+                isPublicChannel
+                    ? Icons.campaign
+                    : (isRecording ? Icons.stop_circle : Icons.mic),
                 color: isRecording ? Colors.redAccent : Colors.white70,
               ),
-              onPressed: onStartStopRecording,
-              tooltip: isRecording ? 'Stop & send' : 'Record voice note',
+              onPressed: isPublicChannel ? onOpenLiveTalk : onStartStopRecording,
+              tooltip: isPublicChannel
+                  ? 'Push to talk (OpenMANET Comms)'
+                  : (isRecording ? 'Stop & send' : 'Record voice note'),
             ),
             IconButton(
               icon: isSending

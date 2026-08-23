@@ -37,6 +37,7 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
   bool _sleepModeEnabled = false;
   bool _saving = false;
   bool _requesting = false;
+  bool _provisioning = false;
   String? _error;
 
   @override
@@ -49,6 +50,8 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
 
   @override
   void dispose() {
+    // Never leave the radio stuck in provisioning because the user backed out.
+    _finishProvisioning();
     widget.session.removeListener(_onChanged);
     _userNameController.dispose();
     _beaconIntervalController.dispose();
@@ -85,14 +88,72 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
     });
   }
 
-  Future<void> _requestFromDevice() async {
-    setState(() => _requesting = true);
+  /// Waits for [test] to hold on the session state, or gives up after
+  /// [timeout]. Device responses arrive as state updates, not futures.
+  Future<bool> _waitForState(
+    bool Function(EdgezMeshState state) test, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    if (test(widget.session.state)) return true;
+    final completer = Completer<bool>();
+    void listener() {
+      if (!completer.isCompleted && test(widget.session.state)) {
+        completer.complete(true);
+      }
+    }
+
+    widget.session.addListener(listener);
     try {
+      return await completer.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      widget.session.removeListener(listener);
+    }
+  }
+
+  /// Reads the radio's settings through the SDK's documented provisioning
+  /// sequence: enter provisioning, authorize the session, wait for the device
+  /// licence to come back authorized, and only then ask for settings. Firmware
+  /// can ignore a settings request that arrives before authorization, which is
+  /// why the licence gate is not optional.
+  Future<void> _requestFromDevice() async {
+    setState(() {
+      _requesting = true;
+      _error = null;
+    });
+    try {
+      widget.session.beginProvisioning();
+      _provisioning = true;
+
+      await widget.session.authorizeSession();
+      final authorized = await _waitForState(
+        (s) => s.status?.licenseStatus.isAuthorized == true,
+      );
+      if (!authorized) {
+        final label = widget.session.state.status?.licenseStatus.label ??
+            'License status unknown';
+        if (mounted) setState(() => _error = 'Device not authorized — $label');
+        return;
+      }
+
       await widget.session.requestDeviceSettings();
-    } catch (_) {
-      // Best-effort — form still works from defaults/manual entry.
+      await _waitForState((s) => s.deviceSettings != null);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = 'Could not read settings from the radio: $e');
+      }
     } finally {
       if (mounted) setState(() => _requesting = false);
+    }
+  }
+
+  /// Leaves provisioning mode. Safe to call more than once.
+  void _finishProvisioning() {
+    if (!_provisioning) return;
+    _provisioning = false;
+    try {
+      widget.session.endProvisioning();
+    } catch (_) {
+      // Nothing useful to do if the radio already dropped.
     }
   }
 
@@ -133,6 +194,8 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
         userPrivateKey: existing?.userPrivateKey ?? const <int>[],
       );
       await widget.session.sendDeviceSettings(settings);
+      // Step 8 of the documented flow — leave provisioning once written.
+      _finishProvisioning();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Device settings sent.')),
@@ -150,6 +213,8 @@ class _MeshDeviceSettingsPageState extends State<MeshDeviceSettingsPage> {
       backgroundColor: const Color(0xFF0B0F05),
       appBar: AppBar(
         backgroundColor: AppColors.tertiaryGreen,
+        iconTheme: const IconThemeData(color: Colors.white),
+        actionsIconTheme: const IconThemeData(color: Colors.white),
         title: Text(
           'Device Settings',
           style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600),

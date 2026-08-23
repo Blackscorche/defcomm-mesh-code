@@ -3,19 +3,20 @@ import 'dart:async';
 import 'package:off_grid_mesh/core/theme/app_colors.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/kill_switch_service.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_callout.dart';
+import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_group_store.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_local_cache.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_marker_store.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/data/mesh_zone_store.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_conversation_page.dart';
-import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_device_settings_page.dart';
-import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_driver_store_page.dart';
-import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_firmware_update_page.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_map_view.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_tactical_dashboard.dart';
+import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_topology_screen.dart';
 import 'package:off_grid_mesh/features/off_grid_mesh/presentation/widgets/mesh_voice_call_bar.dart';
+import 'package:off_grid_mesh/features/off_grid_mesh/support/mesh_config_sync.dart';
 import 'package:off_grid_mesh/init_dependencies.dart';
 import 'package:edgez_flutter_sdk/edgez_flutter_sdk.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:google_fonts/google_fonts.dart';
 
@@ -26,7 +27,22 @@ import 'package:google_fonts/google_fonts.dart';
 /// phone-to-phone Bluetooth messaging. Every participant needs their own
 /// paired EdgeZ hardware unit for messages to actually travel over HaLow.
 class MeshHomePage extends StatefulWidget {
-  const MeshHomePage({super.key});
+  const MeshHomePage({
+    super.key,
+    this.appsBuilder,
+    this.messagingBuilder,
+    this.recentCallsBuilder,
+    this.profileBuilder,
+    this.settingsBuilder,
+  });
+
+  /// Host-owned screens forwarded to [MeshTacticalDashboard] on tablets.
+  /// Null keeps the standalone placeholders — see that widget for details.
+  final WidgetBuilder? appsBuilder;
+  final WidgetBuilder? messagingBuilder;
+  final WidgetBuilder? recentCallsBuilder;
+  final WidgetBuilder? profileBuilder;
+  final WidgetBuilder? settingsBuilder;
 
   @override
   State<MeshHomePage> createState() => _MeshHomePageState();
@@ -37,6 +53,7 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   late final MeshLocalCache _cache;
   late final MeshMarkerStore _markerStore;
   late final MeshZoneStore _zoneStore;
+  late final MeshGroupStore _groupStore;
   final _killSwitch = KillSwitchService();
 
   // Guards against re-applying a stale snapshot over live in-memory state
@@ -46,19 +63,52 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   bool _dirty = false;
   Timer? _persistTimer;
   bool _airplaneModeOn = false;
+  final EdgezBleConfigurationStore _bleConfigStore = EdgezBleConfigurationStore();
+
+  /// Tracks the presented full-screen call route so it can be removed exactly
+  /// once when the call ends, without disturbing anything else on the stack.
+  Route<void>? _callRoute;
+  EdgezVoiceCallPhase _lastCallPhase = EdgezVoiceCallPhase.idle;
+
+  /// Whether mesh join settings have ever been entered. Without them the radio
+  /// can connect over BLE but never joins a mesh, so no contacts appear — the
+  /// empty state needs to say so rather than blaming discovery.
+  bool _meshConfigured = false;
 
   @override
   void initState() {
     super.initState();
+    // The tactical map is designed for a wide viewport (side rail + docked
+    // Tools panel) — lock landscape for the life of this screen and hand
+    // orientation control back to the rest of the app on the way out.
+    //
+    // Deferred to after the first frame on purpose. Requesting the rotation
+    // during initState rotates the window while the opening frame is still
+    // being laid out, and the native map's SurfaceView pins the stale
+    // metrics: the UI ends up laid out at the portrait width inside a
+    // landscape window, leaving a dead band down one side and overlapping
+    // chrome. Letting the first frame settle first makes the rotation a
+    // normal metrics change that Flutter re-lays out cleanly.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]));
+    });
     _session = serviceLocator<EdgezMeshSession>();
     _cache = MeshLocalCache(serviceLocator<GetStorage>());
     _markerStore = MeshMarkerStore(_session, serviceLocator<GetStorage>());
     _zoneStore = MeshZoneStore(_session, serviceLocator<GetStorage>());
+    _groupStore = MeshGroupStore(_session, serviceLocator<GetStorage>());
 
     if (!_cacheRestored) {
       _cacheRestored = true;
       _cache.restoreInto(_session);
     }
+
+    // Join a mesh and reconnect the last radio without waiting on the user.
+    unawaited(_bootstrapMesh());
 
     _session.addListener(_onSessionChanged);
     _persistTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -75,6 +125,45 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   void _onSessionChanged() {
     _dirty = true;
     if (mounted) setState(() {});
+    _syncCallScreen();
+  }
+
+  /// Presents the full-screen call UI for the whole life of a call and takes
+  /// it away once the call goes idle, so a call is never something the user
+  /// has to go looking for. Works for both layouts, since the tablet
+  /// dashboard is built by this page.
+  void _syncCallScreen() {
+    final phase = _session.state.voiceCall.phase;
+    if (phase == _lastCallPhase) return;
+    _lastCallPhase = phase;
+    if (!mounted) return;
+
+    if (phase != EdgezVoiceCallPhase.idle && _callRoute == null) {
+      final route = MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (_) => MeshVoiceCallScreen(
+          session: _session,
+          onAccept: () async {
+            await _session.sdk.cancelIncomingCallNotification();
+            await _session.acceptVoiceCall();
+          },
+          onEnd: () async {
+            await _session.sdk.cancelIncomingCallNotification();
+            await _session.endVoiceCall();
+          },
+        ),
+      );
+      _callRoute = route;
+      unawaited(
+        Navigator.of(context).push(route).whenComplete(() => _callRoute = null),
+      );
+    } else if (phase == EdgezVoiceCallPhase.idle && _callRoute != null) {
+      final route = _callRoute!;
+      _callRoute = null;
+      // Hand the lock screen back once the call is over.
+      unawaited(_session.sdk.clearCallLockScreenPresentation());
+      Navigator.of(context).removeRoute(route);
+    }
   }
 
   @override
@@ -90,11 +179,6 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
   Future<void> _refreshAirplaneModeStatus() async {
     final on = await _killSwitch.isAirplaneModeOn();
     if (mounted) setState(() => _airplaneModeOn = on);
-  }
-
-  Future<void> _confirmAndActivateKillSwitch() async {
-    final activated = await confirmAndActivateKillSwitch(context, _killSwitch, _session);
-    if (activated && mounted) setState(() => _airplaneModeOn = true);
   }
 
   Future<void> _showCalloutDialog() async {
@@ -133,7 +217,11 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
       ),
     );
     if (text == null || text.isEmpty || !mounted) return;
-    final count = await sendMeshCallout(_session, text);
+    final count = await sendMeshCallout(
+      _session,
+      text,
+      markerStore: _markerStore,
+    );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -148,13 +236,80 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
 
   @override
   void dispose() {
+    unawaited(SystemChrome.setPreferredOrientations(DeviceOrientation.values));
     WidgetsBinding.instance.removeObserver(this);
+    // Guide: stop scanning when the selection screen closes. The BLE scan is
+    // a battery and radio drain that would otherwise outlive this page.
+    unawaited(_session.stopBleScan());
     _session.removeListener(_onSessionChanged);
     _persistTimer?.cancel();
     unawaited(_cache.persist(_session.state));
     _markerStore.dispose();
     _zoneStore.dispose();
+    _groupStore.dispose();
     super.dispose();
+  }
+
+  Future<void> _bootstrapMesh() async {
+    if (mounted) setState(() => _meshConfigured = true);
+    try {
+      await applyMeshConfig(_session, resolveMeshJoinSettings(_cache));
+    } catch (e) {
+      debugPrint('⚠️ Could not apply mesh config: $e');
+      return;
+    }
+    await _autoConnectLastRadio();
+  }
+
+  /// Reconnects whichever radio was used last, matching the SDK example's
+  /// auto-connect behaviour. First run still needs one manual pick.
+  Future<void> _autoConnectLastRadio() async {
+    if (_session.state.connection != EdgezConnectionType.none) return;
+    try {
+      final config = await _bleConfigStore.load();
+      if (!config.autoConnect || !config.hasSelectedDevice) return;
+      await _connectRadio(config.deviceId);
+    } catch (e) {
+      debugPrint('⚠️ Mesh auto-connect skipped: $e');
+    }
+  }
+
+  /// Remembers the chosen radio so the next launch reconnects on its own.
+  Future<void> _rememberRadio(EdgezBleDevice device) async {
+    try {
+      await _bleConfigStore.saveSelectedDevice(device);
+      await _bleConfigStore.setAutoConnect(true);
+    } catch (e) {
+      debugPrint('⚠️ Could not remember radio: $e');
+    }
+  }
+
+  /// The single connect path. Notification permission is requested here rather
+  /// than at first use, because it has to be granted *before* connecting for
+  /// backgrounded message and call notifications to be allowed to appear.
+  /// Connects to an EdgeZ radio over BLE.
+  ///
+  /// Re-applies the mesh config immediately before `connectBle`, matching the
+  /// SDK example's `_connectBleDevice` exactly (its comment: "Match the
+  /// Android flow: make the current mesh configuration available before BLE
+  /// service discovery emits its ready event."). [_bootstrapMesh] already
+  /// applies it once at launch, but that can be seconds or minutes before a
+  /// manual device pick from the BLE list — reapplying here removes that gap
+  /// so config is never stale relative to the connection that races it. A
+  /// connection that wins that race would leave the radio connected but
+  /// never joined: BLE devices show up, but no contacts ever appear.
+  Future<void> _connectRadio(String deviceId) async {
+    try {
+      await applyMeshConfig(_session, resolveMeshJoinSettings(_cache));
+    } catch (e) {
+      debugPrint('⚠️ Could not refresh mesh config before connect: $e');
+    }
+    try {
+      await _session.sdk.requestNotificationPermission();
+    } catch (_) {
+      // Older native build, or the user declined — connecting still works.
+    }
+    await _session.connectBle(deviceId);
   }
 
   Future<void> _openMeshSettings() async {
@@ -170,21 +325,9 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
     );
     if (result == null) return;
     await _cache.writeSettings(result);
+    if (mounted) setState(() => _meshConfigured = result.meshId.trim().isNotEmpty);
     try {
-      final identity = await serviceLocator<EdgezIdentityStore>().getOrCreate();
-      await _session.initializeMesh(
-        EdgezMeshConfig(
-          countryCode: result.countryCode,
-          meshId: result.meshId,
-          passphrase: result.passphrase,
-          maxHop: result.maxHop,
-          identity: identity,
-          beacon: const EdgezBeaconConfig(
-            shareLocation: true,
-            intervalSeconds: 45,
-          ),
-        ),
-      );
+      await applyMeshConfig(_session, result);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -204,79 +347,25 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
         airplaneModeOn: _airplaneModeOn,
         onKillSwitchActivated: () => setState(() => _airplaneModeOn = true),
         onOpenMeshSettings: _openMeshSettings,
+        groupStore: _groupStore,
+        appsBuilder: widget.appsBuilder,
+        messagingBuilder: widget.messagingBuilder,
+        recentCallsBuilder: widget.recentCallsBuilder,
+        profileBuilder: widget.profileBuilder,
+        settingsBuilder: widget.settingsBuilder,
       );
     }
     final state = _session.state;
-    return DefaultTabController(
-      length: 3,
-      child: Scaffold(
-        backgroundColor: const Color(0xFF0B0F05),
-        appBar: AppBar(
-          backgroundColor: AppColors.tertiaryGreen,
-          title: Text(
-            'Off-Grid Mesh',
-            style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600),
-          ),
-          actions: [
-            IconButton(
-              icon: const Icon(Icons.campaign, color: Colors.orangeAccent),
-              tooltip: 'Send callout to team',
-              onPressed: _showCalloutDialog,
-            ),
-            IconButton(
-              icon: Icon(
-                Icons.sos,
-                color: _airplaneModeOn ? Colors.redAccent : Colors.white,
-              ),
-              tooltip: 'Kill switch',
-              onPressed: _confirmAndActivateKillSwitch,
-            ),
-            IconButton(
-              icon: const Icon(Icons.system_update_alt, color: Colors.white),
-              tooltip: 'Firmware update',
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => MeshFirmwareUpdatePage(session: _session),
-                ),
-              ),
-            ),
-            IconButton(
-              icon: const Icon(Icons.sensors, color: Colors.white),
-              tooltip: 'Sensor drivers',
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const MeshDriverStorePage()),
-              ),
-            ),
-            IconButton(
-              icon: const Icon(Icons.tune, color: Colors.white),
-              tooltip: 'Device settings',
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => MeshDeviceSettingsPage(session: _session),
-                ),
-              ),
-            ),
-            IconButton(
-              icon: const Icon(Icons.settings, color: Colors.white),
-              tooltip: 'Mesh settings',
-              onPressed: _openMeshSettings,
-            ),
-          ],
-          bottom: TabBar(
-            indicatorColor: Colors.white,
-            labelColor: Colors.white,
-            unselectedLabelColor: Colors.white60,
-            tabs: const [
-              Tab(icon: Icon(Icons.people), text: 'Contacts'),
-              Tab(icon: Icon(Icons.map), text: 'Map'),
-              Tab(icon: Icon(Icons.hub), text: 'Topology'),
-            ],
-          ),
-        ),
-        body: Column(
+    // Map-first phone entry, matching a tactical-awareness map app's
+    // layout: full-screen map with floating chrome (status/tool chips, a
+    // side zoom/locate rail, a Tools drawer) instead of a tabbed contact
+    // list. Contacts and Topology move to pushed pages reachable from the
+    // Tools drawer / bottom Chat button rather than being separate tabs.
+    return Scaffold(
+      backgroundColor: const Color(0xFF0B0F05),
+      body: SafeArea(
+        bottom: false,
+        child: Column(
           children: [
             if (!state.voiceCall.isIdle)
               MeshVoiceCallBar(
@@ -295,19 +384,85 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
                 onEnd: () => unawaited(_session.endVoiceCall()),
               ),
             Expanded(
-              child: TabBarView(
-                children: [
-                  _buildContactsTab(),
-                  MeshMapView(
-                    session: _session,
-                    markerStore: _markerStore,
-                    zoneStore: _zoneStore,
-                  ),
-                  _TopologyTab(session: _session),
-                ],
+              child: MeshMapView(
+                session: _session,
+                markerStore: _markerStore,
+                zoneStore: _zoneStore,
+                groupStore: _groupStore,
+                killSwitch: _killSwitch,
+                airplaneModeOn: _airplaneModeOn,
+                onKillSwitchActivated: () => setState(() => _airplaneModeOn = true),
+                onOpenMeshSettings: _openMeshSettings,
+                onOpenCallout: _showCalloutDialog,
+                onOpenContacts: _openContactsPage,
+                onOpenTopology: _openTopologyPage,
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  void _openContactsPage() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          backgroundColor: const Color(0xFF0B0F05),
+          appBar: AppBar(
+            backgroundColor: AppColors.tertiaryGreen,
+            iconTheme: const IconThemeData(color: Colors.white),
+            title: Text('Contacts',
+                style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600)),
+          ),
+          // Without this, the page is a one-time snapshot of
+          // `_session.state` taken when it was pushed: the outer
+          // MeshHomePage's setState (from `_onSessionChanged`) rebuilds the
+          // screen *behind* this route, not this pushed one, so a
+          // newly-discovered node never appears here even after it shows up
+          // in `_session.state.sortedNodes` — the exact "tablet echoes,
+          // phone doesn't" gap, since the tablet's contact list lives
+          // directly in the main tree instead of a pushed route.
+          body: AnimatedBuilder(
+            animation: _session,
+            builder: (context, _) => _buildContactsTab(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Mesh topology + BATMAN routing table, using the SDK example's
+  /// `TopologyScreen` verbatim so the two stay in lockstep.
+  void _openTopologyPage() {
+    unawaited(
+      _session.requestRoutingTable().catchError((Object error) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Routing table request failed: $error')),
+        );
+      }),
+    );
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          backgroundColor: const Color(0xFF0B0F05),
+          body: AnimatedBuilder(
+            animation: _session,
+            builder: (context, _) {
+              final meshState = _session.state;
+              return TopologyScreen(
+                users: meshState.sortedNodes,
+                links: meshState.topologyLinks,
+                routes: meshState.routingTable,
+                loading: meshState.routingTableLoading,
+                onRefresh: _session.requestRoutingTable,
+                onBack: () => Navigator.of(context).pop(),
+              );
+            },
+          ),
         ),
       ),
     );
@@ -335,47 +490,90 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
             ),
           _StatusPanel(session: _session),
           const Divider(color: Colors.white12, height: 1),
-          _BleDevicesPanel(session: _session),
+          _BleDevicesPanel(
+            session: _session,
+            onDeviceSelected: (device) => unawaited(() async {
+              await _rememberRadio(device);
+              // Guide order: stop scanning, then connect.
+              await _session.stopBleScan();
+              await _connectRadio(device.id);
+            }()),
+          ),
           const Divider(color: Colors.white12, height: 1),
           Expanded(
-            child: state.sortedNodes.isEmpty
-                ? Center(
-                    child: Text(
-                      state.connection == EdgezConnectionType.none
-                          ? 'Connect to your SignalX radio to see mesh contacts.'
-                          : 'No mesh contacts discovered yet.',
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.poppins(color: Colors.white54),
+            child: Builder(builder: (context) {
+              // `sortedNodes` always includes the SDK's 5 built-in public
+              // channels (`EdgezPublicChannels.nodes`) — they are seeded into
+              // session state unconditionally, not discovered, so the list is
+              // never actually empty. Checking `.isEmpty` on it meant the
+              // "connect to your radio" guidance could never show, and the 5
+              // channels with no real peer behind them read as "devices
+              // connected" when nothing had. Split real nodes from channels,
+              // and check emptiness against the real ones only.
+              final realNodes =
+                  state.sortedNodes.where((n) => !n.isPublicChannel).toList();
+              final channels =
+                  state.sortedNodes.where((n) => n.isPublicChannel).toList();
+
+              Widget buildTile(EdgezMeshNode node) => _NodeTile(
+                    node: node,
+                    latestSample: state.sensorSamples[node.nodeNum]?.lastOrNull,
+                    onTap: !node.opensConversation
+                        ? null
+                        : () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => MeshConversationPage(
+                                  nodeNum: node.nodeNum,
+                                ),
+                              ),
+                            );
+                          },
+                    onCall: !node.opensConversation || !state.voiceCall.isIdle
+                        ? null
+                        : () => _session.startVoiceCall(node.nodeNum),
+                  );
+
+              return ListView(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                children: [
+                  if (realNodes.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+                      child: Text(
+                        !_meshConfigured
+                            ? 'No mesh joined yet.\nOpen Mesh settings and enter the same\ncountry, mesh ID and passphrase as your team.'
+                            : state.connection == EdgezConnectionType.none
+                                ? 'Connect to your SignalX radio to see mesh contacts.'
+                                : 'No mesh contacts discovered yet.',
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.poppins(color: Colors.white54),
+                      ),
+                    )
+                  else
+                    for (final node in realNodes) ...[
+                      buildTile(node),
+                      const Divider(color: Colors.white12, height: 1),
+                    ],
+                  if (channels.isNotEmpty)
+                    Theme(
+                      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                      child: ExpansionTile(
+                        initiallyExpanded: false,
+                        leading: const Icon(Icons.campaign_outlined, color: Colors.white54),
+                        title: Text('Public channels',
+                            style: GoogleFonts.poppins(color: Colors.white70, fontSize: 14)),
+                        subtitle: Text(
+                          '${channels.length} built-in — always available, not connected devices',
+                          style: GoogleFonts.poppins(color: Colors.white38, fontSize: 11),
+                        ),
+                        children: [for (final node in channels) buildTile(node)],
+                      ),
                     ),
-                  )
-                : ListView.separated(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemCount: state.sortedNodes.length,
-                    separatorBuilder: (_, __) =>
-                        const Divider(color: Colors.white12, height: 1),
-                    itemBuilder: (context, index) {
-                      final node = state.sortedNodes[index];
-                      return _NodeTile(
-                        node: node,
-                        latestSample: state.sensorSamples[node.nodeNum]?.lastOrNull,
-                        onTap: !node.opensConversation
-                            ? null
-                            : () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => MeshConversationPage(
-                                      nodeNum: node.nodeNum,
-                                    ),
-                                  ),
-                                );
-                              },
-                        onCall: !node.opensConversation || !state.voiceCall.isIdle
-                            ? null
-                            : () => _session.startVoiceCall(node.nodeNum),
-                      );
-                    },
-                  ),
+                ],
+              );
+            }),
           ),
         ],
       );
@@ -385,79 +583,6 @@ class _MeshHomePageState extends State<MeshHomePage> with WidgetsBindingObserver
 /// Shows the mesh routing topology — which nodes can directly hear each
 /// other, and at what signal strength — so you can see how messages
 /// actually hop across the mesh rather than just who's reachable.
-class _TopologyTab extends StatefulWidget {
-  const _TopologyTab({required this.session});
-
-  final EdgezMeshSession session;
-
-  @override
-  State<_TopologyTab> createState() => _TopologyTabState();
-}
-
-class _TopologyTabState extends State<_TopologyTab> {
-  @override
-  void initState() {
-    super.initState();
-    widget.session.addListener(_onChanged);
-  }
-
-  @override
-  void dispose() {
-    widget.session.removeListener(_onChanged);
-    super.dispose();
-  }
-
-  void _onChanged() {
-    if (mounted) setState(() {});
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final state = widget.session.state;
-    final links = <String, EdgezTopologyLink>{};
-    for (final link in state.topologyLinks) {
-      links[link.undirectedKey] = link;
-    }
-    final sorted = links.values.toList()
-      ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
-
-    if (sorted.isEmpty) {
-      return Center(
-        child: Text(
-          'No routing links seen yet.',
-          style: GoogleFonts.poppins(color: Colors.white54),
-        ),
-      );
-    }
-
-    String nameFor(int nodeNum) =>
-        state.nodes[nodeNum]?.resolvedDisplayName ?? 'Node $nodeNum';
-
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemCount: sorted.length,
-      separatorBuilder: (_, __) => const Divider(color: Colors.white12, height: 1),
-      itemBuilder: (context, index) {
-        final link = sorted[index];
-        final ageMs = DateTime.now().millisecondsSinceEpoch - link.lastSeenMs;
-        final ageLabel = ageMs < 60000
-            ? '${(ageMs / 1000).round()}s ago'
-            : '${(ageMs / 60000).round()}m ago';
-        return ListTile(
-          leading: const Icon(Icons.hub, color: AppColors.secondaryGreen),
-          title: Text(
-            '${nameFor(link.reporterNodeNum)} ↔ ${nameFor(link.peerNodeNum)}',
-            style: GoogleFonts.poppins(color: Colors.white, fontSize: 14),
-          ),
-          subtitle: Text(
-            '${link.rssiDbm != null ? '${link.rssiDbm} dBm' : 'RSSI unknown'} · seen $ageLabel',
-            style: GoogleFonts.poppins(color: Colors.white54, fontSize: 12),
-          ),
-        );
-      },
-    );
-  }
-}
 
 class _StatusPanel extends StatelessWidget {
   const _StatusPanel({required this.session});
@@ -514,9 +639,12 @@ class _StatusPanel extends StatelessWidget {
 }
 
 class _BleDevicesPanel extends StatelessWidget {
-  const _BleDevicesPanel({required this.session});
+  const _BleDevicesPanel({required this.session, required this.onDeviceSelected});
 
   final EdgezMeshSession session;
+
+  /// Lets the page record the pick so the next launch reconnects on its own.
+  final ValueChanged<EdgezBleDevice> onDeviceSelected;
 
   @override
   Widget build(BuildContext context) {
@@ -568,7 +696,7 @@ class _BleDevicesPanel extends StatelessWidget {
                       device.label,
                       style: GoogleFonts.poppins(color: Colors.white, fontSize: 12),
                     ),
-                    onPressed: () => session.connectBle(device.id),
+                    onPressed: () => onDeviceSelected(device),
                   );
                 },
               ),

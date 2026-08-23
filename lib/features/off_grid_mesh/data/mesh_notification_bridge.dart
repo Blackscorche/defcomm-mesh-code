@@ -11,6 +11,9 @@ import 'package:off_grid_mesh/features/off_grid_mesh/presentation/pages/mesh_con
 
 import 'mesh_active_conversation.dart';
 import 'mesh_callout.dart';
+import 'mesh_group.dart';
+import 'mesh_marker.dart';
+import 'mesh_zone.dart';
 
 /// Surfaces a system/local notification for mesh activity that happens
 /// while the user isn't looking at the relevant screen: an inbound text or
@@ -23,12 +26,26 @@ class MeshNotificationBridge {
   MeshNotificationBridge({
     required this.session,
     required this.notifications,
-  });
+    GlobalKey<NavigatorState>? navigator,
+  }) : navigator = navigator ?? navigatorKey;
 
   final EdgezMeshSession session;
   final LocalNotificationService notifications;
 
+  /// Navigator used to surface interrupting SOS/callout dialogs. Defaults to
+  /// this project's own key, which is what the standalone app attaches to its
+  /// `MaterialApp`. A host app that owns its navigator must pass that key in,
+  /// otherwise there is no live `Navigator` behind the default and the
+  /// broadcast modals silently never appear.
+  final GlobalKey<NavigatorState> navigator;
+
   final Map<int, int> _lastMessageTsByNode = {};
+
+  /// Latest position each contact has broadcast, so an SOS or callout can be
+  /// shown with *where* the sender was. Positions arrive as marker payloads on
+  /// the same conversation stream, and are attributed by transport rather than
+  /// by anything claimed in the message body.
+  final Map<int, MeshMarker> _lastMarkerByNode = {};
   Set<int> _knownNodeNums = {};
   EdgezVoiceCallPhase _lastCallPhase = EdgezVoiceCallPhase.idle;
   bool _started = false;
@@ -88,6 +105,42 @@ class MeshNotificationBridge {
         if (message.timestampMs > maxTs) maxTs = message.timestampMs;
         if (message.timestampMs <= lastSeenTs) continue;
         if (message.mine) continue;
+
+        // Marker and zone broadcasts travel as ordinary text messages. Record
+        // the position (it is how an SOS/callout carries "where"), then stop —
+        // otherwise the raw JSON surfaces as a notification.
+        final marker = tryDecodeMeshMarker(
+          message.text,
+          fromNodeNum: nodeNum,
+          fromDisplayName:
+              state.nodes[nodeNum]?.resolvedDisplayName ?? 'Mesh contact',
+        );
+        if (marker != null) {
+          _lastMarkerByNode[nodeNum] = marker;
+          continue;
+        }
+        if (isMeshZonePayload(message.text)) continue;
+
+        // Group traffic is surfaced by the group screen, and a raw control
+        // payload in the notification tray helps nobody.
+        final groupMessage = tryDecodeMeshGroupMessage(
+          message.text,
+          fromNodeNum: nodeNum,
+          fromDisplayName:
+              state.nodes[nodeNum]?.resolvedDisplayName ?? 'Mesh contact',
+          timestampMs: message.timestampMs,
+        );
+        if (groupMessage != null) {
+          unawaited(notifications.showNotification(
+            id: _idFor('group', nodeNum),
+            title: groupMessage.fromDisplayName,
+            body: groupMessage.text,
+            payload: jsonEncode({'kind': 'mesh_home'}),
+          ));
+          continue;
+        }
+        if (isMeshGroupPayload(message.text)) continue;
+
         if (MeshActiveConversation.currentNodeNum == nodeNum) continue;
 
         final name = state.nodes[nodeNum]?.resolvedDisplayName ?? 'Mesh contact';
@@ -142,8 +195,9 @@ class MeshNotificationBridge {
     required IconData icon,
     required Color color,
   }) {
-    final context = navigatorKey.currentContext;
+    final context = navigator.currentContext;
     if (context == null) return;
+    final marker = _lastMarkerByNode[nodeNum];
     showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -156,18 +210,64 @@ class MeshNotificationBridge {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(fromName,
-                style: GoogleFonts.poppins(
-                    color: Colors.white54, fontSize: 12, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 8),
+            // Who sent it leads — in a distress case that is the first thing
+            // the reader needs, ahead of the message body.
+            Row(
+              children: [
+                Icon(Icons.person, color: color, size: 16),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    fromName,
+                    style: GoogleFonts.poppins(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
             Text(text, style: GoogleFonts.poppins(color: Colors.white, fontSize: 15)),
+            if (marker != null) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Icon(Icons.place, color: Colors.white38, size: 14),
+                  const SizedBox(width: 6),
+                  Text(
+                    '${marker.latitude.toStringAsFixed(5)}, '
+                    '${marker.longitude.toStringAsFixed(5)}',
+                    style: GoogleFonts.poppins(
+                        color: Colors.white54, fontSize: 12),
+                  ),
+                ],
+              ),
+            ] else ...[
+              const SizedBox(height: 12),
+              Text('No position shared',
+                  style:
+                      GoogleFonts.poppins(color: Colors.white24, fontSize: 11)),
+            ],
           ],
         ),
         actions: [
+          if (marker != null)
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                meshMapFocus.value = MeshMapTarget(
+                  latitude: marker.latitude,
+                  longitude: marker.longitude,
+                  label: fromName,
+                );
+              },
+              child: const Text('Show on map'),
+            ),
           TextButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              navigatorKey.currentState?.push(
+              navigator.currentState?.push(
                 MaterialPageRoute(builder: (_) => MeshConversationPage(nodeNum: nodeNum)),
               );
             },

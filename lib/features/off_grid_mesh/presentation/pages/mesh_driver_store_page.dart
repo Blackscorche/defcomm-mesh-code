@@ -119,6 +119,8 @@ class _MeshDriverStorePageState extends State<MeshDriverStorePage> {
       backgroundColor: const Color(0xFF0B0F05),
       appBar: AppBar(
         backgroundColor: AppColors.tertiaryGreen,
+        iconTheme: const IconThemeData(color: Colors.white),
+        actionsIconTheme: const IconThemeData(color: Colors.white),
         title: Text(
           'Sensor Drivers',
           style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600),

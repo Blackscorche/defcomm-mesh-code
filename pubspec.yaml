@@ -30,7 +30,9 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  edgez_flutter_sdk: ^0.1.7
+  # Local checkout (0.3.0) — see the host app's pubspec for why.
+  edgez_flutter_sdk:
+    path: ../../flutter-sdk
   file_picker: ^10.3.2
   flutter_map: ^8.2.2
   geolocator: ^14.0.2
@@ -38,6 +40,14 @@ dependencies:
   google_fonts: ^6.3.2
   http: ^1.5.0
   latlong2: ^0.9.1
+  # Offline map tile storage — see data/mesh_offline_tiles.dart.
+  path_provider: ^2.1.5
+
+  # Reuses the host app's real walkie-talkie UI (ChannelsScreen/
+  # VoiceRecordingScreen) for offline mesh PTT instead of a mesh-specific
+  # rebuild — see support/mesh_walkie_talkie_bridge.dart.
+  walkie_talkie:
+    path: ../../walkie_talkie
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.

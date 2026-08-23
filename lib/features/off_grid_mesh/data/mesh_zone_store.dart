@@ -118,6 +118,16 @@ class MeshZoneStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Clears every zone from this device only — like [removeZone], this does
+  /// not propagate to teammates (individual deletes don't sync today either;
+  /// see [removeZone]).
+  void clearAll() {
+    if (_zones.isEmpty) return;
+    _zones.clear();
+    unawaited(_persist());
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _session.removeListener(_onSessionChanged);

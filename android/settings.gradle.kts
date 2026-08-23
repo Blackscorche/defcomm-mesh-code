@@ -1,7 +1,14 @@
 pluginManagement {
-    // The SDK installation is read-only in this remote workspace. Gradle needs a
-    // writable project cache for included builds, so use a local mirror instead.
-    includeBuild("flutter-gradle-plugin-cache")
+    val flutterSdkPath =
+        run {
+            val properties = java.util.Properties()
+            file("local.properties").inputStream().use { properties.load(it) }
+            val flutterSdkPath = properties.getProperty("flutter.sdk")
+            require(flutterSdkPath != null) { "flutter.sdk not set in local.properties" }
+            flutterSdkPath
+        }
+
+    includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
         google()

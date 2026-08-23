@@ -118,6 +118,16 @@ class MeshMarkerStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Clears every marker from this device only — like [removeMarker], this
+  /// does not propagate to teammates (individual deletes don't sync today
+  /// either; see [removeMarker]).
+  void clearAll() {
+    if (_markers.isEmpty) return;
+    _markers.clear();
+    unawaited(_persist());
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _session.removeListener(_onSessionChanged);
